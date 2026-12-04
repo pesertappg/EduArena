@@ -53,12 +53,25 @@ body:after{width:420px;height:420px;right:-170px;bottom:-120px;background:radial
 </style>
 </head>
 <body><main id="app"></main>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-database-compat.js"></script>
 <script>
 'use strict';
-const SUPABASE_URL='https://pcwxomxkwylpcdwddavt.supabase.co';
-const SUPABASE_PUBLISHABLE_KEY='sb_publishable_BokmgnnwISV8WtqWIBPf0w_L2FuVV6g';
-const supabaseClient=window.supabase.createClient(SUPABASE_URL,SUPABASE_PUBLISHABLE_KEY);
+const firebaseConfig={
+ apiKey:'AIzaSyByy9kD86MQz0rV_V9lJmfYHAkPQRjnITQ',
+ authDomain:'eduarena-ppg.firebaseapp.com',
+ databaseURL:'https://eduarena-ppg-default-rtdb.asia-southeast1.firebasedatabase.app',
+ projectId:'eduarena-ppg',
+ storageBucket:'eduarena-ppg.firebasestorage.app',
+ messagingSenderId:'434360573294',
+ appId:'1:434360573294:web:6f74e78b8a0058491ff57f',
+ measurementId:'G-PBLDDJDL40'
+};
+firebase.initializeApp(firebaseConfig);
+const firebaseAuth=firebase.auth();
+const firebaseDB=firebase.database();
+let activeMaterialsRef=null;
 const KEY='eduarena_v2';
 const ARENAS=[
 {id:'radar',icon:'📡',name:'Radar Arena',desc:'Memetakan pengetahuan awal melalui pertanyaan pemantik.',color:'#0794a8'},
@@ -76,74 +89,91 @@ function materials(){return data.materials[data.session]||[]}
 function usernameEmail(username){return `${username}@login.eduarena.app`}
 function setLoginMessage(message){const e=document.getElementById('loginErr');if(e)e.textContent=message}
 async function loadCloudMaterials(username,migrateLocal=false){
- const {data:rows,error}=await supabaseClient.from('materials').select('id,title,content,created_at').order('created_at',{ascending:true});
- if(error)throw error;
- let list=rows||[];
+ const user=firebaseAuth.currentUser;
+ if(!user)throw new Error('Sesi pengguna tidak ditemukan. Silakan masuk kembali.');
+ const ref=firebaseDB.ref(`users/${user.uid}/materials`);
+ const snapshot=await ref.once('value');
+ let records=snapshot.val()||{};
  const localList=data.materials[username]||[];
- if(migrateLocal&&list.length===0&&localList.length){
-   const payload=localList.map(m=>({title:m.title,content:m.text}));
-   const {error:insertError}=await supabaseClient.from('materials').insert(payload);
-   if(insertError)throw insertError;
-   const {data:newRows,error:reloadError}=await supabaseClient.from('materials').select('id,title,content,created_at').order('created_at',{ascending:true});
-   if(reloadError)throw reloadError;
-   list=newRows||[];
+ if(migrateLocal&&Object.keys(records).length===0&&localList.length){
+   const updates={};
+   localList.forEach(m=>{const key=ref.push().key;updates[key]={title:m.title,content:m.text,created_at:Date.now()};});
+   if(Object.keys(updates).length)await ref.update(updates);
+   const fresh=await ref.once('value');records=fresh.val()||{};
  }
- data.materials[username]=list.map(m=>({id:m.id,title:m.title,text:m.content}));
+ data.materials[username]=Object.entries(records).map(([id,m])=>({id,title:m.title||'',text:m.content||''}));
  data.session=username;
- // Supabase now handles passwords. Remove any legacy plaintext passwords from local storage.
  data.users={};
  save();
+ if(activeMaterialsRef)activeMaterialsRef.off('value');
+ activeMaterialsRef=ref;
+ activeMaterialsRef.on('value',snap=>{
+   const cloud=snap.val()||{};
+   data.materials[username]=Object.entries(cloud).map(([id,m])=>({id,title:m.title||'',text:m.content||''}));
+   data.session=username;
+   save();
+   if(page==='home'||page==='material')app();
+ });
 }
 async function login(){
  if(cloudBusy)return;
  const u=document.getElementById('user').value.trim().toLowerCase(),p=document.getElementById('pass').value;
- if(u.length<3||p.length<4){setLoginMessage('Username minimal 3 karakter dan password minimal 4 karakter.');return}
+ if(u.length<3||p.length<6){setLoginMessage('Username minimal 3 karakter dan password minimal 6 karakter.');return}
  if(!/^[a-z0-9._-]+$/.test(u)){setLoginMessage('Username hanya boleh memakai huruf a-z, angka, titik, garis bawah, atau tanda hubung.');return}
  cloudBusy=true;setLoginMessage('Menghubungkan ke EduArena...');
+ const email=usernameEmail(u);
  try{
-   let result=await supabaseClient.auth.signInWithPassword({email:usernameEmail(u),password:p});
-   if(result.error){
-     const signup=await supabaseClient.auth.signUp({email:usernameEmail(u),password:p});
-     if(signup.error){
-       const msg=String(signup.error.message||'').toLowerCase();
-       if(msg.includes('already registered')||msg.includes('already exists')||msg.includes('user already'))throw new Error('Username sudah terdaftar. Periksa password Anda.');
-       if(msg.includes('confirm')||msg.includes('email'))throw new Error('Pendaftaran belum berhasil. Pastikan konfirmasi email dinonaktifkan pada pengaturan Supabase Authentication.');
-       throw signup.error;
-     }
-     if(!signup.data.session)throw new Error('Akun dibuat, tetapi sesi login belum tersedia. Pastikan Confirm email dinonaktifkan di Supabase Authentication, lalu coba masuk lagi.');
-     result=signup;
+   let credential;
+   try{
+     credential=await firebaseAuth.createUserWithEmailAndPassword(email,p);
+   }catch(createError){
+     if(createError.code==='auth/email-already-in-use'){
+       credential=await firebaseAuth.signInWithEmailAndPassword(email,p);
+     }else{throw createError;}
    }
-   if(result.error)throw result.error;
    await loadCloudMaterials(u,true);
    go('home');
  }catch(err){
-   const msg=String(err?.message||'');
-   setLoginMessage(msg.includes('Failed to fetch')?'Tidak dapat menghubungi Supabase. Periksa koneksi internet dan Project URL.':msg||'Login gagal. Silakan coba lagi.');
+   const code=err?.code||'';
+   let msg=err?.message||'Login gagal. Silakan coba lagi.';
+   if(code==='auth/wrong-password'||code==='auth/invalid-credential')msg='Username atau password tidak sesuai.';
+   else if(code==='auth/invalid-email')msg='Format username tidak valid.';
+   else if(code==='auth/weak-password')msg='Password terlalu lemah. Gunakan minimal 6 karakter.';
+   else if(code==='auth/network-request-failed')msg='Tidak dapat menghubungi Firebase. Periksa koneksi internet.';
+   else if(msg.includes('PERMISSION_DENIED'))msg='Akses database ditolak. Periksa Rules Realtime Database.';
+   setLoginMessage(msg);
  }finally{cloudBusy=false;const b=document.querySelector('.form .btn');if(b)b.disabled=false;}
 }
-async function logout(){await supabaseClient.auth.signOut();data.session=null;save();go('login')}
+async function logout(){
+ if(activeMaterialsRef){activeMaterialsRef.off('value');activeMaterialsRef=null;}
+ await firebaseAuth.signOut();data.session=null;save();go('login');
+}
 async function addMaterial(){
  const title=document.getElementById('mtitle').value.trim(),text=document.getElementById('mtext').value.trim();
  if(!title||!text){alert('Isi judul dan isi materi terlebih dahulu.');return}
- const {data:row,error}=await supabaseClient.from('materials').insert({title,content:text}).select('id,title,content').single();
- if(error){alert('Materi belum tersimpan di cloud: '+error.message);return}
- materials().push({id:row.id,title:row.title,text:row.content});save();go('home');
+ const user=firebaseAuth.currentUser;
+ if(!user){alert('Sesi login berakhir. Silakan masuk kembali.');go('login');return}
+ try{
+   const ref=firebaseDB.ref(`users/${user.uid}/materials`).push();
+   await ref.set({title,content:text,created_at:Date.now()});
+ }catch(error){alert('Materi belum tersimpan di Firebase: '+error.message);}
 }
 async function removeMaterial(id){
- const {error}=await supabaseClient.from('materials').delete().eq('id',id);
- if(error){alert('Materi belum dapat dihapus: '+error.message);return}
- data.materials[data.session]=materials().filter(m=>m.id!==id);save();go('home');
+ const user=firebaseAuth.currentUser;
+ if(!user){alert('Sesi login berakhir. Silakan masuk kembali.');go('login');return}
+ try{await firebaseDB.ref(`users/${user.uid}/materials/${id}`).remove();}
+ catch(error){alert('Materi belum dapat dihapus: '+error.message);}
 }
-async function bootCloud(){
- try{
-   const {data:sessionData,error}=await supabaseClient.auth.getSession();
-   if(error||!sessionData.session)return;
-   const email=sessionData.session.user.email||'';
+function bootCloud(){
+ firebaseAuth.onAuthStateChanged(async user=>{
+   if(!user)return;
+   const email=user.email||'';
    const suffix='@login.eduarena.app';
    if(!email.endsWith(suffix))return;
-   const u=email.slice(0,-suffix.length);
-   await loadCloudMaterials(u,false);go('home');
- }catch(err){console.error('EduArena cloud session:',err);}
+   const username=email.slice(0,-suffix.length);
+   try{await loadCloudMaterials(username,false);go('home');}
+   catch(err){console.error('EduArena Firebase session:',err);setLoginMessage(err.message||'Gagal memuat data EduArena.');}
+ });
 }
 function selectArena(id){if(!materials().length){alert('Tambahkan materi terlebih dahulu.');return}currentArena=id;currentMaterial=null;state={};go('material')}
 function selectMaterial(id){currentMaterial=materials().find(m=>m.id===id);state={};go(currentArena)}
@@ -305,7 +335,7 @@ function cariStart(){
 function cariGuess(){const x=(document.getElementById('guess')?.value||'').trim().toLowerCase();if(!x)return;if(state.targets.includes(x)&&!state.found.includes(x)){state.found.push(x);state.cariMsg='✓ Kata ditemukan.';app()}else{state.cariMsg='✕ Kata tersebut tidak termasuk kata kunci yang tersedia.';app()}}
 function submitTanding(){const v=(document.getElementById('tans')?.value||'').trim();if(!v)return;const q=state.qs[state.i];const ok=v.localeCompare(q.a,{sensitivity:'base',ignorePunctuation:true})===0;state.feedback={ok,opt:v};if(ok)state.scores[state.groups[state.i%state.groups.length]]++;app()}
 const views={
-login(){return `<div class="wrap"><div class="form"><div class="brand">EduArena<small>Pembelajaran Mendalam</small></div><div class="card" style="margin-top:18px"><h1>Masuk / Daftar</h1><p class="muted">Masuk dengan username untuk menyimpan materi di cloud dan mengaksesnya dari perangkat lain.</p><label>Username</label><input class="input" id="user" autocomplete="username" placeholder="Username"><label>Password</label><input class="input" id="pass" type="password" autocomplete="current-password" placeholder="Password" onkeydown="if(event.key==='Enter')login()"><div class="err" id="loginErr"></div><button class="btn" onclick="login()">Masuk / Daftar</button><p class="login-note">Username baru otomatis dibuat. Jika username sudah ada, password harus benar.</p></div></div></div>`},
+login(){return `<div class="wrap"><div class="form"><div class="brand">EduArena<small>Pembelajaran Mendalam</small></div><div class="card" style="margin-top:18px"><h1>Masuk / Daftar</h1><p class="muted">Masuk dengan username untuk menyimpan materi di cloud dan mengaksesnya dari perangkat lain.</p><label>Username</label><input class="input" id="user" autocomplete="username" placeholder="Username"><label>Password</label><input class="input" id="pass" type="password" autocomplete="current-password" placeholder="Password" onkeydown="if(event.key==='Enter')login()"><div class="err" id="loginErr"></div><button class="btn" onclick="login()">Masuk / Daftar</button><p class="login-note">Username baru otomatis dibuat. Jika username sudah terdaftar, masukkan password yang benar.</p></div></div></div>`},
 home(){return `<div class="wrap"><div class="top"><div class="brand">EduArena<small>Ubah materi menjadi aktivitas belajar</small></div><div class="row"><span class="pill">👤 ${esc(data.session)}</span><button class="btn alt" onclick="logout()">Keluar</button></div></div><section class="hero"><h1>Belajar lebih bermakna.</h1><p>Belajar, Bermain, Berkembang!</p><div class="tags"><span class="tag">🧘 Berkesadaran</span><span class="tag">💡 Bermakna</span><span class="tag">🎉 Menggembirakan</span></div></section><div class="grid">${ARENAS.map(a=>`<button class="card arena" onclick="selectArena('${a.id}')" style="border-top:5px solid ${a.color}"><span class="ico">${a.icon}</span><h3>${a.name}</h3><span class="muted">${a.desc}</span></button>`).join('')}</div><section class="section"><div class="row between"><h2>📚 Materi Saya</h2><span class="badge">${materials().length} materi</span></div><div class="card"><input class="input" id="mtitle" placeholder="Judul materi"><textarea class="area" id="mtext" rows="6" placeholder="Tempel isi materi di sini..."></textarea><button class="btn" onclick="addMaterial()">+ Simpan Materi</button></div><div class="list">${materials().map(m=>`<div class="card material"><div><b>${esc(m.title)}</b><div class="muted">${esc(m.text.slice(0,150))}${m.text.length>150?'…':''}</div></div><button class="btn alt" onclick="removeMaterial('${m.id}')">Hapus</button></div>`).join('')||'<div class="card muted">Belum ada materi.</div>'}</div></section></div>`},
 material(){const a=ARENAS.find(x=>x.id===currentArena);return `<div class="wrap"><div class="top"><button class="btn alt" onclick="go('home')">← Beranda</button><div class="brand">${a.icon} ${a.name}<small>Pilih materi</small></div></div><div class="list">${materials().map(m=>`<div class="card material"><div><b>${esc(m.title)}</b><div class="muted">${esc(m.text.slice(0,180))}${m.text.length>180?'…':''}</div></div><button class="btn" onclick="selectMaterial('${m.id}')">Pilih →</button></div>`).join('')}</div></div>`},
 radar(){return `<div class="wrap"><div class="top"><button class="btn alt" onclick="go('material')">← Materi</button><div class="brand">📡 Radar Arena</div></div><div class="card"><h2>${esc(currentMaterial.title)}</h2><label>Jumlah pertanyaan: <b id="cv">6</b></label><input type="range" min="1" max="12" value="6" oninput="state.count=+this.value;document.getElementById('cv').textContent=this.value"><label>Nama siswa, satu nama per baris</label><textarea class="area" id="names" rows="7" placeholder="Masukkan nama siswa..."></textarea><button class="btn" onclick="radarStart()">Mulai Radar</button></div></div>`},
